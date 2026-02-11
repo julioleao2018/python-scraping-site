@@ -3,6 +3,7 @@ import re
 import argparse
 import time
 import sys
+from datetime import datetime
 from dataclasses import dataclass, asdict
 from typing import Optional, List, Dict, Tuple, Any
 from urllib.parse import urljoin, urlparse
@@ -149,6 +150,24 @@ def abs_url(base: str, maybe: Optional[str]) -> Optional[str]:
     return urljoin(base, maybe)
 
 
+def canonicalize_url(u: str) -> str:
+    """Normalize URLs for de-duplication (drop query/fragment; normalize trailing slash)."""
+    p = urlparse(u)
+    path = p.path or "/"
+    if not path.endswith("/"):
+        path = path + "/"
+    return p._replace(query="", fragment="", path=path).geturl()
+
+
+def normalize_list_page_url(u: str) -> str:
+    """Normalize list/pagination URLs without dropping query params."""
+    p = urlparse(u)
+    path = p.path or "/"
+    if not path.endswith("/"):
+        path = path + "/"
+    return p._replace(fragment="", path=path).geturl()
+
+
 def same_site(a: str, b: str) -> bool:
     return urlparse(a).netloc == urlparse(b).netloc
 
@@ -286,7 +305,9 @@ def discover_episode_urls(anime_url: str, soup: BeautifulSoup) -> List[str]:
     for a in soup.find_all("a", href=True):
         href = a.get("href")
         if looks_like_episode_link(anime_url, href):
-            urls.append(abs_url(anime_url, href))
+            u = abs_url(anime_url, href)
+            if u:
+                urls.append(canonicalize_url(u))
 
     # de-dup while preserving order
     seen = set()
@@ -350,6 +371,344 @@ def infer_season_number_from_slug(slug: str) -> int:
         except ValueError:
             pass
     return 1
+
+
+def parse_episode_date_to_published_at(text: str) -> Optional[str]:
+    t = normalize_space(text)
+    if not t:
+        return None
+    # Examples: "Sep. 20, 2020" / "Oct. 09, 2020" (sometimes without dot)
+    for fmt in ("%b. %d, %Y", "%b %d, %Y"):
+        try:
+            dt = datetime.strptime(t, fmt)
+            return dt.strftime("%Y-%m-%d 00:00:00")
+        except ValueError:
+            pass
+    return None
+
+
+def discover_episode_entries(anime_url: str, soup: BeautifulSoup) -> List[Dict[str, Any]]:
+    """Discover episode URLs + metadata from the anime page episode list."""
+
+    def parse_episode_li(li, *, season_number: Optional[int]) -> Optional[Dict[str, Any]]:
+        a = li.select_one(".episodiotitle a[href]") or li.find("a", href=True)
+        if not a or not a.get("href"):
+            return None
+
+        url = abs_url(anime_url, a.get("href"))
+        if not url:
+            return None
+        url = canonicalize_url(url)
+
+        num = None
+        num_tag = li.find(class_=re.compile(r"\bnumerando\b", re.I))
+        if num_tag:
+            m = re.search(r"(\d{1,4})", normalize_space(num_tag.get_text(" ", strip=True)))
+            if m:
+                try:
+                    num = int(m.group(1))
+                except ValueError:
+                    num = None
+
+        published_at = None
+        date_tag = li.find("span", class_=re.compile(r"\bdate\b", re.I))
+        if date_tag:
+            published_at = parse_episode_date_to_published_at(date_tag.get_text(" ", strip=True))
+
+        thumb_url = None
+        img = li.select_one(".imagen img") or li.find("img")
+        if img:
+            thumb = img.get("src") or img.get("data-src") or img.get("data-lazy-src")
+            if thumb:
+                thumb_url = abs_url(anime_url, thumb)
+
+        return {
+            "url": url,
+            "number": num,
+            "thumb_url": thumb_url,
+            "published_at": published_at,
+            "season": season_number,
+        }
+
+    # Preferred structure on this site: <div id="seasons"><div class="se-c"> ... <ul class="episodios">...
+    entries: List[Dict[str, Any]] = []
+    seasons_root = soup.find(id="seasons")
+    if seasons_root:
+        for se_c in seasons_root.select(".se-c"):
+            season_number: Optional[int] = None
+            se_t = se_c.select_one(".se-q .se-t")
+            if se_t:
+                m = re.search(r"(\d{1,2})", normalize_space(se_t.get_text(" ", strip=True)))
+                if m:
+                    try:
+                        season_number = int(m.group(1))
+                    except ValueError:
+                        season_number = None
+
+            if season_number is None:
+                title = se_c.select_one(".se-q .title")
+                if title:
+                    m = re.search(r"\b(?:temporada|season)\s*(\d{1,2})\b", normalize_space(title.get_text(" ", strip=True)), re.I)
+                    if m:
+                        try:
+                            season_number = int(m.group(1))
+                        except ValueError:
+                            season_number = None
+
+            for ul in se_c.select(".se-a ul.episodios"):
+                for li in ul.find_all("li", recursive=False):
+                    item = parse_episode_li(li, season_number=season_number)
+                    if item:
+                        entries.append(item)
+
+        if entries:
+            # De-dup by canonical URL preserving order
+            seen: set[str] = set()
+            out: List[Dict[str, Any]] = []
+            for e in entries:
+                u = e.get("url")
+                if not u or u in seen:
+                    continue
+                seen.add(u)
+                out.append(e)
+            return out
+
+    # Fallback: first <ul class="episodios"> (older HTML)
+    ul = soup.find("ul", class_=re.compile(r"\bepisodios\b", re.I))
+    if not ul:
+        return []
+
+    current_season: Optional[int] = None
+    for li in ul.find_all("li", recursive=False):
+        li_text = normalize_space(li.get_text(" ", strip=True))
+        if li_text and re.search(r"\b(temporada|season)\b", li_text, re.I):
+            if not li.find("a", href=True):
+                m = re.search(r"\b(?:temporada|season)\s*(\d{1,2})\b", li_text, re.I)
+                if m:
+                    try:
+                        current_season = int(m.group(1))
+                    except ValueError:
+                        current_season = current_season
+                continue
+
+        item = parse_episode_li(li, season_number=current_season)
+        if item:
+            entries.append(item)
+
+    # De-dup by canonical URL preserving order
+    seen: set[str] = set()
+    out: List[Dict[str, Any]] = []
+    for e in entries:
+        u = e.get("url")
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        out.append(e)
+    return out
+
+
+def looks_like_season_link(anime_url: str, href: str, text: str) -> bool:
+    if not href:
+        return False
+    u = abs_url(anime_url, href)
+    if not u:
+        return False
+    if not same_site(anime_url, u):
+        return False
+    if looks_like_episode_link(anime_url, href):
+        return False
+
+    t = normalize_space(text).lower()
+    path = urlparse(u).path.lower()
+
+    if re.search(r"\btemporada\b|\bseason\b", t):
+        return True
+    if re.search(r"temporada|season", path, re.I):
+        return True
+    return False
+
+
+def discover_season_page_urls(anime_url: str, soup: BeautifulSoup) -> List[str]:
+    """Try to discover alternate season/list pages from the anime page.
+
+    Many sites expose seasons as separate URLs, dropdown options, or tabs.
+    """
+
+    urls: List[str] = []
+    urls.append(normalize_list_page_url(anime_url))
+
+    for a in soup.find_all("a", href=True):
+        href = a.get("href")
+        txt = extract_link_text(a)
+        if looks_like_season_link(anime_url, href, txt):
+            u = abs_url(anime_url, href)
+            if u:
+                urls.append(normalize_list_page_url(u))
+
+    # Some sites render season choices as <option value="...">Temporada 2</option>
+    for opt in soup.find_all("option"):
+        val = (opt.get("value") or "").strip()
+        label = normalize_space(opt.get_text(" ", strip=True))
+        if not val and not label:
+            continue
+        if re.search(r"\btemporada\b|\bseason\b", label, re.I):
+            u = abs_url(anime_url, val) if val else None
+            if u and same_site(anime_url, u):
+                urls.append(normalize_list_page_url(u))
+
+    # de-dup preserving order
+    seen: set[str] = set()
+    out: List[str] = []
+    for u in urls:
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def discover_pagination_urls(list_page_url: str, soup: BeautifulSoup) -> List[str]:
+    """Find pagination/list pages (not episode pages) for the current list page."""
+
+    candidates: List[str] = []
+
+    def consider(href: Optional[str]) -> None:
+        if not href:
+            return
+        u = abs_url(list_page_url, href)
+        if not u:
+            return
+        if not same_site(list_page_url, u):
+            return
+        # Exclude episode links; pagination should be list pages.
+        if looks_like_episode_link(list_page_url, href):
+            return
+
+        raw = href.lower()
+        # Heuristics: typical pagination markers.
+        if not re.search(r"(/page/\d+/?$|\bpage=\d+\b|\bpaged=\d+\b|\bpagina=\d+\b)", raw, re.I):
+            return
+        candidates.append(normalize_list_page_url(u))
+
+    # <link rel="next" href="...">
+    for link in soup.find_all("link", attrs={"rel": True, "href": True}):
+        rel = link.get("rel")
+        rel_txt = " ".join(rel).lower() if isinstance(rel, list) else str(rel).lower()
+        if "next" in rel_txt:
+            consider(link.get("href"))
+
+    # <a rel="next" href>
+    for a in soup.find_all("a", href=True):
+        rel = a.get("rel")
+        rel_txt = " ".join(rel).lower() if isinstance(rel, list) else str(rel).lower()
+        if "next" in rel_txt:
+            consider(a.get("href"))
+
+    # Common pagination containers
+    for a in soup.select(".pagination a[href], ul.pagination a[href], nav.pagination a[href], a.page-numbers[href]"):
+        consider(a.get("href"))
+
+    # De-dup preserving order
+    seen: set[str] = set()
+    out: List[str] = []
+    for u in candidates:
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def discover_all_episode_entries(
+    anime_url: str,
+    *,
+    max_list_pages: int = 50,
+    max_season_pages: int = 30,
+) -> List[Dict[str, Any]]:
+    html = fetch(anime_url)
+    soup = soupify(html)
+    return discover_all_episode_entries_from_soup(
+        anime_url,
+        soup,
+        max_list_pages=max_list_pages,
+        max_season_pages=max_season_pages,
+    )
+
+
+def discover_all_episode_entries_from_soup(
+    anime_url: str,
+    soup: BeautifulSoup,
+    *,
+    max_list_pages: int = 50,
+    max_season_pages: int = 30,
+) -> List[Dict[str, Any]]:
+    """Discover episode entries across seasons and pagination.
+
+    Strategy:
+    - Start from the given anime URL soup.
+    - Discover additional season/list pages when available.
+    - BFS through pagination within each list page.
+    - Aggregate unique episodes by canonical episode URL.
+    """
+
+    season_queue: List[str] = discover_season_page_urls(anime_url, soup)
+    visited_season_pages: set[str] = set()
+
+    seen_episode_urls: set[str] = set()
+    out_entries: List[Dict[str, Any]] = []
+
+    while season_queue and len(visited_season_pages) < max_season_pages:
+        season_url = normalize_list_page_url(season_queue.pop(0))
+        if season_url in visited_season_pages:
+            continue
+        visited_season_pages.add(season_url)
+
+        queue: List[str] = [season_url]
+        visited_pages: set[str] = set()
+
+        while queue and len(visited_pages) < max_list_pages:
+            page_url = normalize_list_page_url(queue.pop(0))
+            if page_url in visited_pages:
+                continue
+            visited_pages.add(page_url)
+
+            try:
+                page_html = fetch(page_url)
+            except Exception:
+                continue
+            page_soup = soupify(page_html)
+
+            # As we crawl, we may discover more season/list pages.
+            for s_url in discover_season_page_urls(page_url, page_soup):
+                s_url = normalize_list_page_url(s_url)
+                if s_url not in visited_season_pages and s_url not in season_queue:
+                    season_queue.append(s_url)
+
+            entries = discover_episode_entries(page_url, page_soup)
+            if not entries:
+                # Fallback: discover episode URLs heuristically from this page.
+                ep_urls = discover_episode_urls(page_url, page_soup)
+                entries = [{"url": u, "number": None, "thumb_url": None, "published_at": None} for u in ep_urls]
+
+            for e in entries:
+                u = e.get("url")
+                if not u:
+                    continue
+                u = canonicalize_url(u)
+                if u in seen_episode_urls:
+                    continue
+                seen_episode_urls.add(u)
+                e = dict(e)
+                e["url"] = u
+                out_entries.append(e)
+
+            # Discover more pagination pages.
+            for next_u in discover_pagination_urls(page_url, page_soup):
+                if next_u not in visited_pages and next_u not in queue:
+                    queue.append(next_u)
+
+            if SLEEP_BETWEEN_REQUESTS_SECONDS:
+                time.sleep(SLEEP_BETWEEN_REQUESTS_SECONDS)
+
+    return out_entries
 
 
 # ----------------------------
@@ -639,11 +998,17 @@ def extract_episode_import_records(
     allowed_netlocs: Optional[List[str]],
     allowed_embed_netlocs: Optional[List[str]],
     extract_embed: bool,
+    *,
+    number_hint: Optional[int] = None,
+    thumb_hint: Optional[str] = None,
+    published_at_hint: Optional[str] = None,
 ) -> List[ImportEpisode]:
     html = fetch(ep_url)
     soup = soupify(html)
 
     title, thumb_url = extract_page_title_and_cover(ep_url, soup)
+    if thumb_hint:
+        thumb_url = thumb_hint
     h1 = soup.find("h1")
     if h1:
         h1t = normalize_space(h1.get_text(" ", strip=True))
@@ -665,7 +1030,7 @@ def extract_episode_import_records(
     )
 
     slug = slug_from_url(ep_url)
-    ep_number = parse_episode_number_from_slug(slug)
+    ep_number = number_hint if number_hint is not None else parse_episode_number_from_slug(slug)
     out: List[ImportEpisode] = []
     for embed_url, lang in variants:
         if not embed_url:
@@ -684,7 +1049,7 @@ def extract_episode_import_records(
                 duration_seconds=None,
                 is_free_preview=False,
                 is_in_review=False,
-                published_at=None,
+                published_at=published_at_hint,
             )
         )
 
@@ -709,8 +1074,8 @@ def build_anime_json(
     soup = soupify(html)
 
     anime_title, anime_cover = extract_page_title_and_cover(anime_url, soup)
-    ep_urls = discover_episode_urls(anime_url, soup)
-
+    entries = discover_all_episode_entries_from_soup(anime_url, soup)
+    ep_urls = [e.get("url") for e in entries if e.get("url")]
     if max_episodes is not None:
         ep_urls = ep_urls[:max_episodes]
 
@@ -796,6 +1161,7 @@ def build_anime_import(
     allowed_netlocs: Optional[List[str]] = None,
     allowed_embed_netlocs: Optional[List[str]] = None,
     extract_embed: bool = False,
+    force_season_number: Optional[int] = None,
     default_format: str = "series",
     default_year: Optional[int] = None,
     default_rating: Optional[float] = None,
@@ -812,17 +1178,24 @@ def build_anime_import(
     anime_slug = slug_from_url(anime_url)
     banner_url = anime_cover
 
-    ep_urls = discover_episode_urls(anime_url, soup)
+    entries = discover_all_episode_entries_from_soup(anime_url, soup)
     if max_episodes is not None:
-        ep_urls = ep_urls[:max_episodes]
+        entries = entries[:max_episodes]
 
     season_map: Dict[int, List[ImportEpisode]] = {}
     if progress:
-        progress.start(len(ep_urls))
-    for idx, u in enumerate(ep_urls, start=1):
+        progress.start(len(entries))
+    for idx, entry in enumerate(entries, start=1):
+        u = entry.get("url")
+        if not u:
+            continue
         try:
             slug = slug_from_url(u)
-            season_n = infer_season_number_from_slug(slug)
+            season_hint = entry.get("season")
+            if isinstance(season_hint, int) and season_hint > 0:
+                season_n = season_hint
+            else:
+                season_n = force_season_number if force_season_number is not None else infer_season_number_from_slug(slug)
             if progress:
                 progress.update(idx - 1, f"Episódio: {slug}")
             records = extract_episode_import_records(
@@ -830,6 +1203,9 @@ def build_anime_import(
                 allowed_netlocs=allowed_netlocs,
                 allowed_embed_netlocs=allowed_embed_netlocs,
                 extract_embed=extract_embed,
+                number_hint=entry.get("number"),
+                thumb_hint=entry.get("thumb_url"),
+                published_at_hint=entry.get("published_at"),
             )
             if not records:
                 continue
@@ -888,6 +1264,12 @@ def parse_args() -> argparse.Namespace:
         choices=["legacy", "import"],
         default="legacy",
         help="Output schema: 'legacy' (current) or 'import' (batch ingest)",
+    )
+
+    p.add_argument(
+        "--merge-seasons",
+        action="store_true",
+        help="(import) Treat each provided --url as one season and merge into a single anime (season numbers follow URL order)",
     )
 
     p.add_argument(
@@ -984,36 +1366,87 @@ if __name__ == "__main__":
     genres = parse_genres(args)
 
     progress_enabled = bool(args.progress) if args.progress is not None else bool(getattr(sys.stderr, "isatty", lambda: False)())
-    for u in urls:
-        bar = ProgressBar(enabled=progress_enabled)
-        if args.schema == "import":
-            payload.append(
-                build_anime_import(
-                    u,
-                    max_episodes=args.max_episodes,
-                    allowed_netlocs=allowed,
-                    allowed_embed_netlocs=allowed_embed,
-                    extract_embed=bool(args.extract_embed),
-                    default_format=args.format,
-                    default_year=args.year,
-                    default_rating=args.rating,
-                    default_description=args.description,
-                    is_published=bool(args.is_published),
-                    genres=genres,
-                    progress=bar,
-                )
+    if args.schema == "import" and bool(getattr(args, "merge_seasons", False)) and len(urls) >= 2:
+        base: Optional[Dict[str, Any]] = None
+        merged_seasons: Dict[int, Dict[str, Any]] = {}
+
+        for idx, u in enumerate(urls, start=1):
+            bar = ProgressBar(enabled=progress_enabled)
+            season_number = idx
+            anime_payload = build_anime_import(
+                u,
+                max_episodes=args.max_episodes,
+                allowed_netlocs=allowed,
+                allowed_embed_netlocs=allowed_embed,
+                extract_embed=bool(args.extract_embed),
+                force_season_number=season_number,
+                default_format=args.format,
+                default_year=args.year,
+                default_rating=args.rating,
+                default_description=args.description,
+                is_published=bool(args.is_published),
+                genres=genres,
+                progress=bar,
             )
-        else:
-            payload.append(
-                build_anime_json(
-                    u,
-                    max_episodes=args.max_episodes,
-                    allowed_netlocs=allowed,
-                    allowed_embed_netlocs=allowed_embed,
-                    extract_embed=bool(args.extract_embed),
-                    progress=bar,
+
+            if base is None:
+                base = anime_payload
+
+            for s in (anime_payload.get("seasons") or []):
+                n = int(s.get("number") or season_number)
+                existing = merged_seasons.get(n)
+                if not existing:
+                    merged_seasons[n] = s
+                    continue
+                # Merge episodes and de-dup by (slug, embed_url)
+                eps = list(existing.get("episodes") or []) + list(s.get("episodes") or [])
+                seen: set[tuple[str, str]] = set()
+                out_eps: List[Dict[str, Any]] = []
+                for e in eps:
+                    key = ((e.get("slug") or ""), (e.get("embed_url") or ""))
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    out_eps.append(e)
+                out_eps.sort(key=lambda e: ((e.get("number") or 10**9), (e.get("language") or ""), (e.get("slug") or "")))
+                existing["episodes"] = out_eps
+
+        if base is None:
+            raise SystemExit("Falha ao construir payload de import.")
+
+        base["seasons"] = [merged_seasons[n] for n in sorted(merged_seasons.keys())]
+        payload = [base]
+    else:
+        for u in urls:
+            bar = ProgressBar(enabled=progress_enabled)
+            if args.schema == "import":
+                payload.append(
+                    build_anime_import(
+                        u,
+                        max_episodes=args.max_episodes,
+                        allowed_netlocs=allowed,
+                        allowed_embed_netlocs=allowed_embed,
+                        extract_embed=bool(args.extract_embed),
+                        default_format=args.format,
+                        default_year=args.year,
+                        default_rating=args.rating,
+                        default_description=args.description,
+                        is_published=bool(args.is_published),
+                        genres=genres,
+                        progress=bar,
+                    )
                 )
-            )
+            else:
+                payload.append(
+                    build_anime_json(
+                        u,
+                        max_episodes=args.max_episodes,
+                        allowed_netlocs=allowed,
+                        allowed_embed_netlocs=allowed_embed,
+                        extract_embed=bool(args.extract_embed),
+                        progress=bar,
+                    )
+                )
 
     # Import schema expects list even for single URL.
     out_data: object = payload if args.schema == "import" else (payload[0] if len(payload) == 1 else payload)

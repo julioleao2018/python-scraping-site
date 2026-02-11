@@ -40,6 +40,20 @@ Observações importantes:
 - Episódios **sem `embed_url` são ignorados** no schema `import`.
 - Um mesmo episódio pode gerar **mais de um item** (ex.: `dublado` e `legendado`) quando a página expõe mais de uma opção.
 
+Juntar temporadas (URLs separadas):
+
+- Se o site tiver uma URL por temporada, passe as URLs na ordem e use `--merge-seasons` para gerar **um único anime** com `seasons` 1..N.
+
+```powershell
+\.\.venv\Scripts\python.exe main.py --schema import --merge-seasons --progress \
+  --url "<URL_TEMPORADA_1>" \
+  --url "<URL_TEMPORADA_2>" \
+  --out import.json \
+  --extract-embed \
+  --allow-domain animesonlinecc.to \
+  --allow-embed-domain www.blogger.com
+```
+
 Campos opcionais do schema `import`:
 
 ```powershell
