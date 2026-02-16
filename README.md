@@ -35,6 +35,18 @@ Gera uma **lista** de animes com `seasons[]` e `episodes[]`.
   --allow-embed-domain www.blogger.com
 ```
 
+Para baixar as imagens e trocar as URLs por paths locais (ex.: `assets/jujutsu-kaisen-hd/...`):
+
+```powershell
+.\.venv\Scripts\python.exe main.py --schema import --progress --download-assets \
+  --assets-dir assets \
+  --url "https://animesonlinecc.to/anime/jujutsu-kaisen-hd/" \
+  --out import.json \
+  --extract-embed \
+  --allow-domain animesonlinecc.to \
+  --allow-embed-domain www.blogger.com
+```
+
 Observações importantes:
 
 - Episódios **sem `embed_url` são ignorados** no schema `import`.
@@ -83,6 +95,8 @@ Gera um objeto com `title`, `cover` e `episodes[]`.
 - `--max-episodes N`: limita a quantidade de episódios por anime
 - `--schema legacy|import`: escolhe o formato de saída
 - `--progress` / `--no-progress`: liga/desliga barra de progresso
+- `--download-assets`: baixa imagens (capas/thumbs) e troca URLs por paths locais tipo `assets/<slug>/...`
+- `--assets-dir <pasta>`: pasta base dos assets (default: `assets`)
 
 ### Extração de embed (segurança)
 
@@ -99,6 +113,11 @@ Exemplo para o caso do Blogger:
   --allow-domain animesonlinecc.to \
   --allow-embed-domain www.blogger.com \
   --url "<URL_DO_ANIME>"
+```
+
+CMD
+
+```python main.py --schema import --progress --url "https://animesonlinecc.to/anime/gachiakuta/" --out gachiakuta-import.json --extract-embed --allow-domain animesonlinecc.to --allow-embed-domain www.blogger.com --download-assets --assets-dir assets
 ```
 
 ## Dicas de execução no Windows (PowerShell)

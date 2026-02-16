@@ -3,10 +3,13 @@ import re
 import argparse
 import time
 import sys
+from pathlib import Path
+import mimetypes
 from datetime import datetime
 from dataclasses import dataclass, asdict
 from typing import Optional, List, Dict, Tuple, Any
 from urllib.parse import urljoin, urlparse
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 try:
     import requests
@@ -28,6 +31,126 @@ HEADERS = {
 }
 TIMEOUT = 25
 SLEEP_BETWEEN_REQUESTS_SECONDS = 0.25
+
+
+def path_to_posix(p: Path) -> str:
+    return p.as_posix()
+
+
+def guess_ext_from_url_or_type(url: str, content_type: Optional[str]) -> str:
+    path = urlparse(url).path
+    m = re.search(r"\.(jpg|jpeg|png|webp|gif)(?:$|\?)", path, re.I)
+    if m:
+        ext = m.group(1).lower()
+        return ".jpg" if ext == "jpeg" else f".{ext}"
+
+    if content_type:
+        ctype = content_type.split(";", 1)[0].strip().lower()
+        ext = mimetypes.guess_extension(ctype) or ""
+        if ext.lower() == ".jpe":
+            return ".jpg"
+        if ext:
+            return ext
+
+    return ".jpg"
+
+
+def download_image(url: str, dest_base: Path) -> Path:
+    """Download an image URL into dest_base (without extension), returns the final path."""
+
+    # dest_base is a path like assets/slug/cover (no suffix yet)
+    dest_base.parent.mkdir(parents=True, exist_ok=True)
+
+    # If any existing file matches dest_base.*, keep it.
+    for ext in (".jpg", ".png", ".webp", ".gif"):
+        candidate = dest_base.with_suffix(ext)
+        if candidate.exists() and candidate.stat().st_size > 0:
+            return candidate
+
+    r = requests.get(url, headers=HEADERS, timeout=TIMEOUT, stream=True)
+    r.raise_for_status()
+    ext = guess_ext_from_url_or_type(url, r.headers.get("content-type"))
+    dest = dest_base.with_suffix(ext)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    with open(tmp, "wb") as f:
+        for chunk in r.iter_content(chunk_size=1024 * 64):
+            if not chunk:
+                continue
+            f.write(chunk)
+    tmp.replace(dest)
+    return dest
+
+
+def localize_assets_in_payload(payload: List[Dict[str, Any]], assets_dir: str) -> None:
+    """Download images and replace URLs by local asset paths in-place."""
+
+    assets_root = Path(assets_dir)
+    url_cache: Dict[str, str] = {}
+
+    def localize_url(anime_slug: str, kind: str, url: Optional[str]) -> Optional[str]:
+        if not url:
+            return None
+        if not isinstance(url, str):
+            return url
+        if url.startswith("assets/"):
+            return url
+        if url in url_cache:
+            return url_cache[url]
+
+        # save under assets/<anime_slug>/<kind>/*
+        safe_kind = re.sub(r"[^a-zA-Z0-9_-]+", "_", kind).strip("_") or "file"
+        dest_base = assets_root / anime_slug / safe_kind
+        dest_path = download_image(url, dest_base)
+        rel = path_to_posix(dest_path)
+        url_cache[url] = rel
+        return rel
+
+    for anime in payload:
+        anime_slug = anime.get("slug") or "anime"
+
+        # Anime-level images
+        if "cover_url" in anime:
+            anime["cover_url"] = localize_url(anime_slug, "cover", anime.get("cover_url"))
+        if "banner_url" in anime:
+            anime["banner_url"] = localize_url(anime_slug, "banner", anime.get("banner_url"))
+
+        # Legacy schema
+        if "cover" in anime and "episodes" in anime:
+            anime["cover"] = localize_url(anime_slug, "cover", anime.get("cover"))
+            episodes = anime.get("episodes") or []
+            for i, ep in enumerate(episodes, start=1):
+                if not isinstance(ep, dict):
+                    continue
+                ep_cover = ep.get("cover")
+                if ep_cover:
+                    ep["cover"] = localize_url(anime_slug, f"episodes/ep_{i:03d}", ep_cover)
+
+        # Import schema
+        seasons = anime.get("seasons") or []
+        for s in seasons:
+            if not isinstance(s, dict):
+                continue
+            season_n = s.get("number")
+            if "image_url" in s and s.get("image_url"):
+                sn = int(season_n) if isinstance(season_n, int) else 0
+                s["image_url"] = localize_url(anime_slug, f"season_{sn:02d}", s.get("image_url"))
+
+            episodes = s.get("episodes") or []
+            for ep in episodes:
+                if not isinstance(ep, dict):
+                    continue
+                thumb = ep.get("thumb_url")
+                if thumb:
+                    sn = int(season_n) if isinstance(season_n, int) else 0
+                    num = ep.get("number")
+                    lang = ep.get("language")
+                    if isinstance(num, int):
+                        base = f"thumbs/s{sn:02d}e{num:04d}"
+                    else:
+                        base = f"thumbs/s{sn:02d}_{ep.get('slug') or 'ep'}"
+                    if isinstance(lang, str) and lang:
+                        base = f"{base}_{lang}"
+                    ep["thumb_url"] = localize_url(anime_slug, base, thumb)
 
 
 class ProgressBar:
@@ -172,6 +295,34 @@ def same_site(a: str, b: str) -> bool:
     return urlparse(a).netloc == urlparse(b).netloc
 
 
+def sanitize_embed_url(u: str) -> str:
+    """Normalize embed URLs by dropping non-essential query params.
+
+    Example: Blogger embeds sometimes include an `img=` param that points to a poster image.
+    That param is not required for playback and makes embed URLs noisy.
+    """
+
+    u = (u or "").strip()
+    if not u:
+        return u
+
+    try:
+        p = urlsplit(u)
+    except Exception:
+        return u
+
+    host = (p.netloc or "").lower()
+    path = (p.path or "").lower()
+
+    # Blogger: https://www.blogger.com/video.g?token=...&img=... -> drop img
+    if host.endswith("blogger.com") and path.endswith("/video.g"):
+        q = [(k, v) for (k, v) in parse_qsl(p.query, keep_blank_values=True) if k.lower() != "img"]
+        new_query = urlencode(q, doseq=True)
+        return urlunsplit((p.scheme, p.netloc, p.path, new_query, p.fragment))
+
+    return u
+
+
 def netloc(u: str) -> str:
     return urlparse(u).netloc.lower()
 
@@ -255,10 +406,49 @@ def extract_page_title_and_cover(page_url: str, soup: BeautifulSoup) -> Tuple[st
         if best:
             cover = best[1]
 
+    # Site-specific cleanup (avoid leaking site branding into JSON titles)
+    title = sanitize_title(page_url, title)
     return title, cover
 
 
+def sanitize_title(page_url: str, title: str) -> str:
+    t = normalize_space(title)
+    if not t:
+        return t
+
+    host = netloc(page_url)
+
+    # TOPANIMES: drop trailing "- TopAnimes.net" / "- TOPANIMES.NET"
+    if host.endswith("topanimes.net"):
+        t = re.sub(r"\s*-\s*topanimes\.net\s*$", "", t, flags=re.I)
+
+    return normalize_space(t)
+
+
 def extract_description(soup: BeautifulSoup) -> Optional[str]:
+    # Prefer on-page synopsis blocks when present (more complete than meta description)
+    best: Optional[str] = None
+
+    # TOPANIMES pattern: <div class="sbox"><h2>Sinopse...</h2><div class="wp-content">...</div>
+    for h2 in soup.find_all("h2"):
+        h2t = normalize_space(h2.get_text(" ", strip=True)).lower()
+        if not h2t:
+            continue
+        if "sinopse" not in h2t:
+            continue
+        box = h2.find_parent("div") or h2.parent
+        if not box:
+            continue
+        content = box.find("div", class_=re.compile(r"\bwp-content\b", re.I))
+        if not content:
+            continue
+        txt = normalize_space(content.get_text(" ", strip=True))
+        if txt and (best is None or len(txt) > len(best)):
+            best = txt
+
+    if best:
+        return best
+
     return (
         get_meta(soup, "og:description") or
         get_meta(soup, "twitter:description", attr_name="name") or
@@ -387,6 +577,71 @@ def parse_episode_date_to_published_at(text: str) -> Optional[str]:
     return None
 
 
+def parse_isoish_datetime_to_published_at(text: str) -> Optional[str]:
+    """Parse common datetime strings into 'YYYY-MM-DD HH:MM:SS'.
+
+    Examples seen in the wild:
+    - 2023-07-19 12:48:12
+    - 2025-04-05T14:14:52-03:00
+    - 2025-04-05T14:14:52
+    """
+    t = normalize_space(text)
+    if not t:
+        return None
+
+    m = re.search(r"\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}", t)
+    if not m:
+        return None
+    candidate = m.group(0).replace("T", " ")
+
+    # Keep it simple/robust: return the normalized 19-char stamp.
+    return candidate[:19]
+
+
+def extract_published_at_from_episode_page(soup: BeautifulSoup) -> Optional[str]:
+    """Extract published/upload date from episode page HTML (schema.org / JSON-LD)."""
+
+    # Schema.org meta within VideoObject
+    meta = soup.find("meta", attrs={"itemprop": re.compile(r"^uploadDate$", re.I)})
+    if meta and meta.get("content"):
+        out = parse_isoish_datetime_to_published_at(meta.get("content"))
+        if out:
+            return out
+
+    # Some pages use og:updated_time
+    og_updated = get_meta(soup, "og:updated_time")
+    if og_updated:
+        out = parse_isoish_datetime_to_published_at(og_updated)
+        if out:
+            return out
+
+    # JSON-LD VideoObject
+    for script in soup.find_all("script", attrs={"type": re.compile(r"application/ld\+json", re.I)}):
+        raw = (script.string or script.get_text(" ", strip=True) or "").strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("@type") or "").lower() not in ("videoobject", "episode", "video"):
+                # still allow if it has uploadDate
+                if "uploadDate" not in item:
+                    continue
+            upload = item.get("uploadDate")
+            if isinstance(upload, str):
+                out = parse_isoish_datetime_to_published_at(upload)
+                if out:
+                    return out
+
+    return None
+
+
 def discover_episode_entries(anime_url: str, soup: BeautifulSoup) -> List[Dict[str, Any]]:
     """Discover episode URLs + metadata from the anime page episode list."""
 
@@ -400,13 +655,33 @@ def discover_episode_entries(anime_url: str, soup: BeautifulSoup) -> List[Dict[s
             return None
         url = canonicalize_url(url)
 
-        num = None
+        num: Optional[int] = None
         num_tag = li.find(class_=re.compile(r"\bnumerando\b", re.I))
         if num_tag:
             m = re.search(r"(\d{1,4})", normalize_space(num_tag.get_text(" ", strip=True)))
             if m:
                 try:
                     num = int(m.group(1))
+                except ValueError:
+                    num = None
+
+        # TOPANIMES-like markup: <div class="epnumber">1</div>
+        if num is None:
+            epn = li.find("div", class_=re.compile(r"\bepnumber\b", re.I))
+            if epn:
+                m = re.search(r"\b(\d{1,4})\b", normalize_space(epn.get_text(" ", strip=True)))
+                if m:
+                    try:
+                        num = int(m.group(1))
+                    except ValueError:
+                        num = None
+
+        # Sometimes the anchor text itself is just the episode number.
+        if num is None and a:
+            at = normalize_space(a.get_text(" ", strip=True))
+            if at.isdigit():
+                try:
+                    num = int(at)
                 except ValueError:
                     num = None
 
@@ -748,11 +1023,37 @@ def extract_embed_url(
     # Keep candidate URLs with a bonus score so we can prefer the selected/visible option.
     candidates: List[Tuple[str, int]] = []
 
+    def is_noise_candidate(raw_url: str) -> bool:
+        u = (raw_url or "").strip().lower()
+        if not u:
+            return True
+        if u == "about:blank":
+            return True
+        if u.startswith("javascript:"):
+            return True
+        # Avoid picking static assets as "embed" URLs on JS-driven sites.
+        # IMPORTANT: check the URL *path* extension only (not query params),
+        # since some real embed URLs include image URLs in query strings.
+        try:
+            p = urlparse(u)
+            path = (p.path or "").lower()
+        except Exception:
+            path = ""
+
+        if re.search(r"\.(?:js|css)$", path):
+            return True
+
+        # Avoid picking images as embeds (logos, posters, thumbnails).
+        # (Video files like .mp4/.m3u8 are handled separately.)
+        if re.search(r"\.(?:png|jpe?g|webp|gif|svg)$", path):
+            return True
+        return False
+
     def add_candidate(raw: Optional[str], bonus: int = 0) -> None:
         raw = (raw or "").strip()
         if not raw:
             return
-        if raw.startswith("javascript:"):
+        if is_noise_candidate(raw):
             return
         candidates.append((raw, bonus))
 
@@ -787,9 +1088,16 @@ def extract_embed_url(
         if not box:
             continue
         for iframe in box.find_all("iframe"):
-            add_candidate(iframe.get("src") or iframe.get("data-src"), bonus=8)
+            add_candidate(iframe.get("data-litespeed-src"), bonus=10)
+            add_candidate(iframe.get("data-lazy-src"), bonus=9)
+            add_candidate(iframe.get("data-src"), bonus=9)
+            add_candidate(iframe.get("src"), bonus=8)
         for tag in box.find_all(attrs={"data-src": True}):
             add_candidate(tag.get("data-src"), bonus=6)
+        for tag in box.find_all(attrs={"data-litespeed-src": True}):
+            add_candidate(tag.get("data-litespeed-src"), bonus=6)
+        for tag in box.find_all(attrs={"data-lazy-src": True}):
+            add_candidate(tag.get("data-lazy-src"), bonus=6)
         for tag in box.find_all(attrs={"data-embed": True}):
             add_candidate(tag.get("data-embed"), bonus=6)
         for tag in box.find_all(attrs={"data-player": True}):
@@ -815,9 +1123,10 @@ def extract_embed_url(
 
     # Common: <iframe src="...">
     for iframe in soup.find_all("iframe"):
-        src = iframe.get("src") or iframe.get("data-src")
-        if src:
-            add_candidate(src)
+        for attr in ("data-litespeed-src", "data-lazy-src", "data-src", "src"):
+            v = iframe.get(attr)
+            if v:
+                add_candidate(v)
 
     # Common: <video src> / <source src>
     for video in soup.find_all("video"):
@@ -832,6 +1141,10 @@ def extract_embed_url(
     # Some sites store player URLs in data attributes
     for tag in soup.find_all(attrs={"data-src": True}):
         add_candidate(tag.get("data-src"))
+    for tag in soup.find_all(attrs={"data-litespeed-src": True}):
+        add_candidate(tag.get("data-litespeed-src"))
+    for tag in soup.find_all(attrs={"data-lazy-src": True}):
+        add_candidate(tag.get("data-lazy-src"))
     for tag in soup.find_all(attrs={"data-embed": True}):
         add_candidate(tag.get("data-embed"))
     for tag in soup.find_all(attrs={"data-player": True}):
@@ -840,7 +1153,7 @@ def extract_embed_url(
     # Normalize / absolute / filter junk
     normalized: List[Tuple[str, int]] = []
     for raw, bonus in candidates:
-        normalized.append((abs_url(page_url, raw) or raw, bonus))
+        normalized.append((sanitize_embed_url(abs_url(page_url, raw) or raw), bonus))
 
     # Safety: by default, only allow embeds from the same site as the episode page.
     # If you own/control a separate embed host, pass --allow-embed-domain.
@@ -913,15 +1226,24 @@ def extract_embed_variants(
     def best_from_container(container: BeautifulSoup) -> Optional[str]:
         urls: List[str] = []
         for iframe in container.find_all("iframe"):
-            raw = (iframe.get("src") or iframe.get("data-src") or "").strip()
-            if raw and not raw.startswith("javascript:"):
-                urls.append(abs_url(page_url, raw) or raw)
+            for attr in ("data-litespeed-src", "data-lazy-src", "data-src", "src"):
+                raw = (iframe.get(attr) or "").strip()
+                if raw and not raw.startswith("javascript:") and raw.lower() != "about:blank":
+                    urls.append(sanitize_embed_url(abs_url(page_url, raw) or raw))
         for tag in container.find_all(attrs={"data-src": True}):
             raw = (tag.get("data-src") or "").strip()
             if raw:
-                urls.append(abs_url(page_url, raw) or raw)
+                urls.append(sanitize_embed_url(abs_url(page_url, raw) or raw))
+        for tag in container.find_all(attrs={"data-litespeed-src": True}):
+            raw = (tag.get("data-litespeed-src") or "").strip()
+            if raw:
+                urls.append(sanitize_embed_url(abs_url(page_url, raw) or raw))
+        for tag in container.find_all(attrs={"data-lazy-src": True}):
+            raw = (tag.get("data-lazy-src") or "").strip()
+            if raw:
+                urls.append(sanitize_embed_url(abs_url(page_url, raw) or raw))
 
-        urls = [u for u in urls if u and allow_url(u)]
+        urls = [sanitize_embed_url(u) for u in urls if u and allow_url(u)]
         if not urls:
             return None
         urls.sort(key=score, reverse=True)
@@ -987,7 +1309,10 @@ def extract_episode_info_with_embed(
             ep_url,
             soup,
             allowed_embed_netlocs=allowed_embed_netlocs,
-            allow_cross_site=bool(allowed_embed_netlocs),
+            # When embed extraction is enabled for a domain you explicitly allow,
+            # accept third-party embed hosts by default (e.g. blogger.com), while
+            # still supporting --allow-embed-domain as an optional allowlist.
+            allow_cross_site=True,
         )
 
     return Episode(title=title, url=ep_url, cover=cover, embed_url=embed_url)
@@ -1002,6 +1327,7 @@ def extract_episode_import_records(
     number_hint: Optional[int] = None,
     thumb_hint: Optional[str] = None,
     published_at_hint: Optional[str] = None,
+    include_without_embed: bool = False,
 ) -> List[ImportEpisode]:
     html = fetch(ep_url)
     soup = soupify(html)
@@ -1015,8 +1341,27 @@ def extract_episode_import_records(
         if len(h1t) >= 3:
             title = h1t
 
+    published_at = published_at_hint or extract_published_at_from_episode_page(soup)
+
     if not extract_embed:
-        return []
+        if not include_without_embed:
+            return []
+        slug = slug_from_url(ep_url)
+        ep_number = number_hint if number_hint is not None else parse_episode_number_from_slug(slug)
+        return [
+            ImportEpisode(
+                number=ep_number,
+                title=title,
+                slug=slug,
+                language=None,
+                embed_url=ep_url,
+                thumb_url=thumb_url,
+                duration_seconds=None,
+                is_free_preview=False,
+                is_in_review=False,
+                published_at=published_at,
+            )
+        ]
 
     if not is_allowed(ep_url, allowed_netlocs):
         # Keep behavior safe: if not allowed, skip embeds rather than crash import build.
@@ -1026,7 +1371,9 @@ def extract_episode_import_records(
         ep_url,
         soup,
         allowed_embed_netlocs=allowed_embed_netlocs,
-        allow_cross_site=bool(allowed_embed_netlocs),
+        # Same rationale as extract_episode_info_with_embed: once the episode
+        # domain is allowlisted, allow third-party embed hosts by default.
+        allow_cross_site=True,
     )
 
     slug = slug_from_url(ep_url)
@@ -1049,7 +1396,7 @@ def extract_episode_import_records(
                 duration_seconds=None,
                 is_free_preview=False,
                 is_in_review=False,
-                published_at=published_at_hint,
+                published_at=published_at,
             )
         )
 
@@ -1161,6 +1508,7 @@ def build_anime_import(
     allowed_netlocs: Optional[List[str]] = None,
     allowed_embed_netlocs: Optional[List[str]] = None,
     extract_embed: bool = False,
+    include_without_embed: bool = False,
     force_season_number: Optional[int] = None,
     default_format: str = "series",
     default_year: Optional[int] = None,
@@ -1206,6 +1554,7 @@ def build_anime_import(
                 number_hint=entry.get("number"),
                 thumb_hint=entry.get("thumb_url"),
                 published_at_hint=entry.get("published_at"),
+                include_without_embed=include_without_embed,
             )
             if not records:
                 continue
@@ -1267,6 +1616,17 @@ def parse_args() -> argparse.Namespace:
     )
 
     p.add_argument(
+        "--download-assets",
+        action="store_true",
+        help="Download cover/banner/thumb images and replace URLs with local paths (e.g. assets/<slug>/...)",
+    )
+    p.add_argument(
+        "--assets-dir",
+        default="assets",
+        help="Base directory for downloaded assets when using --download-assets (default: assets)",
+    )
+
+    p.add_argument(
         "--merge-seasons",
         action="store_true",
         help="(import) Treat each provided --url as one season and merge into a single anime (season numbers follow URL order)",
@@ -1289,6 +1649,12 @@ def parse_args() -> argparse.Namespace:
         "--extract-embed",
         action="store_true",
         help="Also try to extract embed/player URL from episode pages (static HTML only)",
+    )
+
+    p.add_argument(
+        "--include-without-embed",
+        action="store_true",
+        help="(import) Include episodes even when embed extraction is disabled or unavailable (embed_url will be the episode page URL).",
     )
     p.add_argument(
         "--allow-domain",
@@ -1427,6 +1793,7 @@ if __name__ == "__main__":
                         allowed_netlocs=allowed,
                         allowed_embed_netlocs=allowed_embed,
                         extract_embed=bool(args.extract_embed),
+                        include_without_embed=bool(getattr(args, "include_without_embed", False)),
                         default_format=args.format,
                         default_year=args.year,
                         default_rating=args.rating,
@@ -1447,6 +1814,9 @@ if __name__ == "__main__":
                         progress=bar,
                     )
                 )
+
+    if bool(getattr(args, "download_assets", False)):
+        localize_assets_in_payload(payload, getattr(args, "assets_dir", "assets"))
 
     # Import schema expects list even for single URL.
     out_data: object = payload if args.schema == "import" else (payload[0] if len(payload) == 1 else payload)
